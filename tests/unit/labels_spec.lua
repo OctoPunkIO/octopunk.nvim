@@ -1,0 +1,92 @@
+local assert = require('helpers.assert')
+local Icons  = require('octopunk.icons')
+local Labels = require('octopunk.labels')
+
+describe('octopunk.labels', function()
+  describe('parse_hex', function()
+    it('returns rgb for a 6-char hex', function()
+      local r, g, b = Labels._parse_hex('d73a4a')
+      assert.eq(r, 0xd7); assert.eq(g, 0x3a); assert.eq(b, 0x4a)
+    end)
+
+    it('strips a leading #', function()
+      local r, g, b = Labels._parse_hex('#1d76db')
+      assert.eq(r, 0x1d); assert.eq(g, 0x76); assert.eq(b, 0xdb)
+    end)
+
+    it('returns nil on garbage input', function()
+      assert.eq(Labels._parse_hex(nil), nil)
+      assert.eq(Labels._parse_hex(''),  nil)
+      assert.eq(Labels._parse_hex('xy'), nil)
+    end)
+  end)
+
+  describe('contrasting_fg', function()
+    it('chooses dark text for a light bg', function()
+      assert.eq(Labels._contrasting_fg(0xff, 0xff, 0xff), '#000000')
+    end)
+
+    it('chooses light text for a dark bg', function()
+      assert.eq(Labels._contrasting_fg(0x10, 0x10, 0x10), '#ffffff')
+    end)
+
+    it('crosses the threshold around mid-luminance', function()
+      -- Pure red (0.299 * 255 = ~76) is below 140 -> light text.
+      assert.eq(Labels._contrasting_fg(0xff, 0x00, 0x00), '#ffffff')
+      -- Pure green (0.587 * 255 = ~150) is above 140 -> dark text.
+      assert.eq(Labels._contrasting_fg(0x00, 0xff, 0x00), '#000000')
+    end)
+  end)
+
+  describe('pill_node (icons on)', function()
+    before_each(function()
+      Icons._reset()
+      Icons.set_mode(true)
+    end)
+
+    it('produces a label string with caps around the name', function()
+      local node = Labels.pill_node('bug', 'd73a4a')
+      assert.eq(node.label,
+        Labels._left_cap .. ' bug ' .. Labels._right_cap)
+    end)
+
+    it('emits 3 hl_ranges: cap, body, cap', function()
+      local node = Labels.pill_node('bug', 'd73a4a')
+      assert.eq(#node.hl_ranges, 3)
+      -- left cap: 0..3 (U+E0B6 is 3 bytes in UTF-8)
+      assert.eq(node.hl_ranges[1].start, 0)
+      assert.eq(node.hl_ranges[1]['end'], 3)
+      assert.eq(node.hl_ranges[1].hl, 'OctopunkLabelCap_d73a4a')
+      -- body: 3..(3 + 1 + 3 + 1) = 3..8 (' bug ')
+      assert.eq(node.hl_ranges[2].start, 3)
+      assert.eq(node.hl_ranges[2]['end'], 8)
+      assert.eq(node.hl_ranges[2].hl, 'OctopunkLabel_d73a4a')
+      -- right cap: 8..11
+      assert.eq(node.hl_ranges[3].start, 8)
+      assert.eq(node.hl_ranges[3]['end'], 11)
+      assert.eq(node.hl_ranges[3].hl, 'OctopunkLabelCap_d73a4a')
+    end)
+
+    it('falls back to the default hl groups for an unparseable color', function()
+      local node = Labels.pill_node('weird', nil)
+      assert.eq(node.hl_ranges[1].hl, 'OctopunkLabelDefaultCap')
+      assert.eq(node.hl_ranges[2].hl, 'OctopunkLabelDefault')
+    end)
+  end)
+
+  describe('pill_node (icons off)', function()
+    before_each(function()
+      Icons._reset()
+      Icons.set_mode(false)
+    end)
+
+    it('falls back to ( name ) without caps', function()
+      local node = Labels.pill_node('bug', 'd73a4a')
+      assert.eq(node.label, '( bug )')
+      assert.eq(#node.hl_ranges, 1)
+      -- One bg highlight covering the whole pill string.
+      assert.eq(node.hl_ranges[1].start, 0)
+      assert.eq(node.hl_ranges[1]['end'], #node.label)
+    end)
+  end)
+end)

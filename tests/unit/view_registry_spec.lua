@@ -1,0 +1,43 @@
+local assert   = require('helpers.assert')
+local Registry = require('octopunk.view.registry')
+
+describe('octopunk.view.registry', function()
+  it('starts empty', function()
+    local r = Registry.new()
+    assert.eq(r:size(), 0)
+    assert.eq(r:get({ org = 'a', repo = 'b', number = 1 }), nil)
+  end)
+
+  it('keys by org/repo/number', function()
+    local r = Registry.new()
+    local view_a = { _t = 'a' }
+    local view_b = { _t = 'b' }
+    r:set({ org = 'cilium', repo = 'cilium',     number = 42 }, view_a)
+    r:set({ org = 'cilium', repo = 'cilium-cli', number = 42 }, view_b)
+    assert.eq(r:size(), 2)
+    assert.eq(r:get({ org = 'cilium', repo = 'cilium',     number = 42 }), view_a)
+    assert.eq(r:get({ org = 'cilium', repo = 'cilium-cli', number = 42 }), view_b)
+  end)
+
+  it('overwrites on duplicate set', function()
+    local r = Registry.new()
+    r:set({ org = 'a', repo = 'b', number = 1 }, 'first')
+    r:set({ org = 'a', repo = 'b', number = 1 }, 'second')
+    assert.eq(r:size(), 1)
+    assert.eq(r:get({ org = 'a', repo = 'b', number = 1 }), 'second')
+  end)
+
+  it('remove drops the entry', function()
+    local r = Registry.new()
+    r:set({ org = 'a', repo = 'b', number = 1 }, {})
+    r:remove({ org = 'a', repo = 'b', number = 1 })
+    assert.eq(r:size(), 0)
+  end)
+
+  it('keys returns sorted keys', function()
+    local r = Registry.new()
+    r:set({ org = 'b', repo = 'x', number = 2 }, {})
+    r:set({ org = 'a', repo = 'x', number = 1 }, {})
+    assert.eq(r:keys(), { 'a/x#1', 'b/x#2' })
+  end)
+end)

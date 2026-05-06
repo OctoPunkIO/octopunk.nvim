@@ -1,0 +1,3 @@
+octopunk snapshot harness self-test
+line two
+line three
