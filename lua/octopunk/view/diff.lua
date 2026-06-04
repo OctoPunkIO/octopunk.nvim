@@ -72,6 +72,22 @@ local function make_diff_buf(name_hint)
   return b
 end
 
+local function restore_window_view_now(win, view)
+  if not (win and view and vim.api.nvim_win_is_valid(win)) then return end
+  local cur = vim.api.nvim_get_current_win()
+  local saved_ei = vim.o.eventignore
+  vim.o.eventignore = 'all'
+  local ok = pcall(vim.api.nvim_set_current_win, win)
+  if ok then
+    pcall(vim.fn.winrestview, view)
+    pcall(vim.cmd, 'redraw')
+  end
+  if cur and vim.api.nvim_win_is_valid(cur) then
+    pcall(vim.api.nvim_set_current_win, cur)
+  end
+  vim.o.eventignore = saved_ei
+end
+
 -- Build a Diff. opts.host_win is the window the View was using for the
 -- "review home" buffer; we vsplit from it.
 function M.new(opts)
@@ -88,12 +104,17 @@ function M.new(opts)
   self._on_thread      = opts.on_thread       -- <CR> on a sign line -> open thread popup
   self._on_add_comment = opts.on_add_comment  -- `a` on a line / visual range
   self._on_toggle_mode = opts.on_toggle_mode  -- `T` flips back to timeline mode
+  self._on_help        = opts.on_help         -- `?` shows keybindings
   return self
 end
 
 function Diff:is_open()
   return self._head_win ~= nil
       and vim.api.nvim_win_is_valid(self._head_win)
+end
+
+function Diff:buffers()
+  return self._base_buf, self._head_buf
 end
 
 -- True when `win_id` is one of the diff's two windows. Used by the
@@ -195,6 +216,11 @@ function Diff:open(path, base_content, head_content)
       pcall(vim.keymap.set, 'n', 'T', function() self._on_toggle_mode() end,
         { buffer = buf, silent = true, nowait = true,
           desc = 'octopunk: toggle timeline / review mode' })
+      if self._on_help then
+        pcall(vim.keymap.set, 'n', '?', function() self._on_help() end,
+          { buffer = buf, silent = true, nowait = true,
+            desc = 'octopunk: show keybindings' })
+      end
     end
   end
 
@@ -276,13 +302,13 @@ function Diff:set_threads(threads, viewing_sha, base_sha, head_sha)
   end
 end
 
-function Diff:_handle_enter()
+-- Public: open the thread(s) anchored at the current cursor line.
+-- Equivalent to pressing <CR> on a diff buffer. Delegates to the
+-- on_thread callback wired by the View.
+function Diff:open_thread_at_cursor()
   if not self._on_thread then return end
   local buf = vim.api.nvim_get_current_buf()
   local row = vim.api.nvim_win_get_cursor(0)[1]
-  -- A line can carry MULTIPLE threads (a hot diff line accumulates
-  -- discussions across review rounds). Collect them all and let the
-  -- thread pane show one at a time with `]`/`[` cycling between them.
   local ids = {}
   local anchor
   for _, a in ipairs(self._anchored) do
@@ -293,6 +319,10 @@ function Diff:_handle_enter()
   end
   if #ids == 0 then return end
   self._on_thread(ids, anchor)
+end
+
+function Diff:_handle_enter()
+  self:open_thread_at_cursor()
 end
 
 -- ----- Thread-pane layout management -------------------------------
@@ -336,6 +366,15 @@ function Diff:open_thread(buf, mode, anchor, opts)
   mode = mode or 'split-middle'
 
   if mode == 'in-diff' then
+    -- Save both views before touching anything — diffoff on one
+    -- window can cause vim to re-scroll the other.
+    local base_view = vim.api.nvim_win_call(self._base_win, function()
+      return vim.fn.winsaveview()
+    end)
+    local head_view = vim.api.nvim_win_call(self._head_win, function()
+      return vim.fn.winsaveview()
+    end)
+
     -- Swap into the side opposite the comment so the user keeps eyes
     -- on the line being discussed. This drops the diff peer; vim will
     -- render the remaining diff side without highlights, accepted as
@@ -343,17 +382,39 @@ function Diff:open_thread(buf, mode, anchor, opts)
     local target = (anchor and anchor.side == 'LEFT')
       and self._head_win or self._base_win
     local original = vim.api.nvim_win_get_buf(target)
-    pcall(vim.api.nvim_win_call, target, function() vim.cmd('diffoff') end)
-    pcall(vim.api.nvim_set_option_value, 'diff', false,
-      { scope = 'local', win = target })
+    local other_win  = (target == self._head_win) and self._base_win or self._head_win
+    local other_view = (target == self._head_win) and base_view or head_view
+
+    -- Suspend diff mode on BOTH file windows while the thread is open.
+    -- Leaving the peer in diff mode keeps scrollbind/cursorbind alive,
+    -- which can make the remaining file window track the thread buffer
+    -- and jump to line 1.
+    for _, win in ipairs({ self._base_win, self._head_win }) do
+      pcall(vim.api.nvim_win_call, win, function() vim.cmd('diffoff') end)
+      pcall(vim.api.nvim_set_option_value, 'diff',       false, { scope = 'local', win = win })
+      pcall(vim.api.nvim_set_option_value, 'scrollbind', false, { scope = 'local', win = win })
+      pcall(vim.api.nvim_set_option_value, 'cursorbind', false, { scope = 'local', win = win })
+    end
+
     pcall(vim.api.nvim_set_option_value, 'winfixbuf', false,
       { scope = 'local', win = target })
     pcall(vim.api.nvim_win_set_buf, target, buf)
     pcall(vim.api.nvim_set_option_value, 'winfixbuf', true,
       { scope = 'local', win = target })
-    self._thread_mode    = 'in-diff'
-    self._thread_win     = target
-    self._thread_swapped = original
+
+    -- Restore the peer window's scroll position after suspending diff
+    -- mode and swapping the thread buffer in.
+    restore_window_view_now(other_win, other_view)
+
+    -- Store the target's saved view for restoration on close, and the
+    -- peer view so ThreadPane can refresh it again after paint/focus.
+    local target_view = (target == self._head_win) and head_view or base_view
+    self._thread_mode      = 'in-diff'
+    self._thread_win       = target
+    self._thread_swapped   = original
+    self._thread_view      = target_view
+    self._thread_peer_win  = other_win
+    self._thread_peer_view = other_view
     return { win = target, original_buf = original }
 
   elseif mode == 'split-middle' then
@@ -417,6 +478,11 @@ function Diff:open_thread(buf, mode, anchor, opts)
   return nil
 end
 
+function Diff:restore_thread_peer_view()
+  if self._thread_mode ~= 'in-diff' then return end
+  restore_window_view_now(self._thread_peer_win, self._thread_peer_view)
+end
+
 -- Reverse whatever open_thread did. For in-diff mode, swaps the
 -- original buffer back and re-enables diff. For split modes, closing
 -- the thread window is enough — vim collapses the parent split and
@@ -428,16 +494,40 @@ function Diff:close_thread()
   self._thread_win     = nil
 
   if mode == 'in-diff' then
-    local original = self._thread_swapped
-    self._thread_swapped = nil
+    local original   = self._thread_swapped
+    local saved_view = self._thread_view
+    self._thread_swapped   = nil
+    self._thread_view      = nil
+    self._thread_peer_win  = nil
+    self._thread_peer_view = nil
     if win and vim.api.nvim_win_is_valid(win)
         and original and vim.api.nvim_buf_is_valid(original) then
+      -- Save the peer window's view before diffthis disturbs it.
+      local other_win = (win == self._head_win) and self._base_win or self._head_win
+      local other_view = nil
+      if other_win and vim.api.nvim_win_is_valid(other_win) then
+        other_view = vim.api.nvim_win_call(other_win, function()
+          return vim.fn.winsaveview()
+        end)
+      end
+
       pcall(vim.api.nvim_set_option_value, 'winfixbuf', false,
         { scope = 'local', win = win })
       pcall(vim.api.nvim_win_set_buf, win, original)
       pcall(vim.api.nvim_set_option_value, 'winfixbuf', true,
         { scope = 'local', win = win })
-      pcall(vim.api.nvim_win_call, win, function() vim.cmd('diffthis') end)
+
+      -- Re-establish diff mode on both file windows, then restore
+      -- views after diffthis has had a chance to recompute layout.
+      pcall(vim.api.nvim_win_call, self._base_win, function() vim.cmd('diffthis') end)
+      pcall(vim.api.nvim_win_call, self._head_win, function() vim.cmd('diffthis') end)
+
+      if saved_view then
+        pcall(vim.api.nvim_win_call, win, function()
+          vim.fn.winrestview(saved_view)
+        end)
+      end
+      restore_window_view_now(other_win, other_view)
     end
     return
   end

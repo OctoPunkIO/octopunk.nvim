@@ -394,6 +394,9 @@ function M.open(app, ref)
       vim.keymap.set('n', 'T', function() self:toggle_mode() end,
         { buffer = b, silent = true, nowait = true,
           desc = 'octopunk: toggle timeline / review mode' })
+      vim.keymap.set('n', '?', function() self:show_help() end,
+        { buffer = b, silent = true, nowait = true,
+          desc = 'octopunk: show keybindings' })
     end
 
     -- gx + double-click: open URL extmark under cursor via vim.ui.open.
@@ -1236,6 +1239,10 @@ function View:_apply_reaction_mutation(subject_id, content, mutate, label)
     end
     self._app:log():info('octopunk: reaction %s (%s)', label, content)
     self:refresh()
+    local pane = self._review and self._review.thread_pane or nil
+    if pane and pane:is_open() then
+      self:_refresh_thread_pane_after_change()
+    end
   end)
 end
 
@@ -1854,15 +1861,24 @@ end
 -- URL carries a comment id and we have to look up the event record to
 -- read viewerHasReacted before deciding add vs remove.
 function View:_find_event_by_id(id)
-  if not (self._data and id) then return nil end
-  for _, ev in ipairs(Sources.all_events(self._data)) do
-    if ev.id == id then return ev end
-    if ev.kind == 'review' and ev.threads then
-      for _, t in ipairs(ev.threads) do
-        for _, c in ipairs(t.comments or {}) do
-          if c.id == id then return c end
+  if not id then return nil end
+  if self._data then
+    for _, ev in ipairs(Sources.all_events(self._data)) do
+      if ev.id == id then return ev end
+      if ev.kind == 'review' and ev.threads then
+        for _, t in ipairs(ev.threads) do
+          for _, c in ipairs(t.comments or {}) do
+            if c.id == id then return c end
+          end
         end
       end
+    end
+  end
+  local active = Review.active()
+  local meta = active and active.meta or nil
+  for _, t in ipairs((meta and meta.threads) or {}) do
+    for _, c in ipairs(t.comments or {}) do
+      if c.id == id then return c end
     end
   end
   return nil
@@ -2086,6 +2102,18 @@ function View:_apply_navigation(nav)
 end
 
 function View:add_comment()
+  -- In review mode, when a file diff is open and the cursor is on a
+  -- diff buffer, delegate to adding a review comment on the current
+  -- diff line (same as pressing `a` on the diff).
+  if self._mode == 'review' and self._review.diff and self._review.diff:is_open() then
+    local curbuf = vim.api.nvim_get_current_buf()
+    local base_buf, head_buf = self._review.diff:buffers()
+    if curbuf == base_buf or curbuf == head_buf then
+      self:_add_review_comment_from_diff()
+      return
+    end
+  end
+
   if not self._data or not self._data.id then
     self._app:log():warn('octopunk: data not loaded yet')
     return
@@ -2992,7 +3020,7 @@ function View:enter_review_mode(on_ready)
   self._mode = 'review'
   self:_render_review()
   self:_apply_review_statusline()
-  vim.notify('octopunk: review mode (T to toggle back)', vim.log.levels.INFO)
+  -- Press `?` for keybindings.
 
   -- Kick off review-meta fetch; tree and any open file refresh on completion.
   Review.refresh(function(active, err)
@@ -3005,13 +3033,10 @@ function View:enter_review_mode(on_ready)
     self._app:log():info('octopunk: review meta loaded (%d commits, %d threads)',
       #(active.meta.commits or {}), #(active.meta.threads or {}))
     -- One-time hint when reviewing a non-OPEN PR. Merged/closed PRs are
-    -- fully reviewable (the API still accepts comments and edits), but
-    -- the user should know the diffs are read-historical.
+    -- fully reviewable (the API still accepts comments and edits).
     if self._data and self._data.state and self._data.state ~= 'open' then
-      vim.notify(
-        string.format('octopunk: PR is %s — review is historical (comments still post)',
-          self._data.state:upper()),
-        vim.log.levels.INFO)
+      self._app:log():info('octopunk: PR is %s — review is historical (comments still post)',
+        self._data.state:upper())
     end
     self:_render_review()    -- now with real commits / files / threads
     if self._review.diff and self._review.selected_file then
@@ -3061,7 +3086,6 @@ function View:exit_review_mode()
       vim.fn.winrestview(self._review.saved_tree_view)
     end)
   end
-  vim.notify('octopunk: timeline mode', vim.log.levels.INFO)
 end
 
 -- Build review tree contents and paint the right pane as the "review
@@ -3199,6 +3223,7 @@ function View:open_file_diff(path)
       on_thread       = function(thread_id) self:_open_thread(thread_id) end,
       on_add_comment  = function(loc) self:_add_review_comment(loc) end,
       on_toggle_mode  = function() self:toggle_mode() end,
+      on_help         = function() self:show_help() end,
     })
   end
   self._review.diff:open(path, base_content, head_content)
@@ -3221,6 +3246,22 @@ function View:_apply_threads_to_diff()
   end
   self._review.diff:set_threads(meta.threads or {},
     Review.viewing_sha(), base_sha, head_sha)
+end
+
+-- Bridge from `add_comment()` when the cursor is on a diff buffer in
+-- review mode. Determines side + line from the current cursor position
+-- and delegates to _add_review_comment.
+function View:_add_review_comment_from_diff()
+  local base_buf, head_buf = self._review.diff:buffers()
+  local curbuf = vim.api.nvim_get_current_buf()
+  local side = (curbuf == base_buf) and 'LEFT' or 'RIGHT'
+  local lnum = vim.api.nvim_win_get_cursor(0)[1]
+  self:_add_review_comment({
+    path       = self._review.selected_file,
+    side       = side,
+    line       = lnum,
+    start_line = nil,
+  })
 end
 
 -- Compose + post a new review comment at the given location. If a
@@ -3297,6 +3338,7 @@ function View:_open_thread(ids, anchor)
       on_delete          = function(c) self:_delete_thread_comment(c) end,
       on_toggle_mode     = function() self:toggle_mode() end,
       on_toggle_resolve  = function(t) self:_toggle_resolve_thread(t) end,
+      on_reaction_url    = function(url) self:_handle_reaction_url(url) end,
     })
   end
   -- Layout is config-driven. The Diff component owns window setup
@@ -3418,6 +3460,137 @@ function View:_toggle_resolve_thread(thread)
     if err then self._app:log():error('octopunk: toggle resolve failed: %s', err); return end
     self:_refresh_thread_pane_after_change()
   end)
+end
+
+-- Review-session lifecycle: pending review on GitHub. While a pending
+-- Help popup showing keybindings for the current mode and buffer
+-- context. Triggered by `?` in normal mode.
+function View:show_help()
+  local lines = {}
+  local function hdr(s) table.insert(lines, '  ' .. s) end
+  local function key(k, desc)
+    table.insert(lines, string.format('  %-7s %s', k, desc))
+  end
+  local function sep() table.insert(lines, '') end
+
+  if self._mode == 'review' then
+    local curbuf = vim.api.nvim_get_current_buf()
+    local on_diff = false
+    if self._review.diff and self._review.diff:is_open() then
+      local base_buf, head_buf = self._review.diff:buffers()
+      on_diff = (curbuf == base_buf or curbuf == head_buf)
+    end
+    if on_diff then
+      hdr('Review (diff)')
+      hdr('─────────────')
+      key('a',      'add comment on line / visual range')
+      key('⏎',       'open thread at cursor')
+      key('T',      'toggle to timeline')
+      sep()
+      key('?',      'show this help')
+    else
+      hdr('Review (tree)')
+      hdr('──────────────')
+      key('T',      'toggle to timeline')
+      key('⏎',       'select file or commit')
+      sep()
+      key('?',      'show this help')
+    end
+  else
+    hdr('Timeline')
+    hdr('────────')
+    key('r',      'enter review (checkout PR)')
+    key('T',      'toggle review mode')
+    sep()
+    key('a',      'add comment')
+    key('q',      'quote-reply')
+    key('e',      'edit comment under cursor')
+    key('D',      'delete comment under cursor')
+    key('R',      'refresh  /  resolve thread')
+    sep()
+    key('⏎ / ↹',  'toggle fold')
+    sep()
+    key('gx',     'open URL under cursor')
+    key('gd',     'navigate to review thread')
+    key('gR',     'go to PR details')
+    sep()
+    key('[ / ]',  'jump between event boxes')
+    key('h / l',  'jump column segments')
+    sep()
+    key('?',      'show this help')
+  end
+
+  -- Dimiss any existing help popup.
+  if self._help_win and vim.api.nvim_win_is_valid(self._help_win) then
+    pcall(vim.api.nvim_win_close, self._help_win, true)
+    self._help_win = nil
+  end
+
+  local width = 0
+  for _, l in ipairs(lines) do
+    if #l > width then width = #l end
+  end
+  width = math.max(42, width + 2)
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  pcall(vim.api.nvim_buf_set_var, buf, 'octopunk', true)
+  vim.bo[buf].bufhidden  = 'wipe'
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative  = 'cursor',
+    row       = 1,
+    col       = 0,
+    width     = width,
+    height    = #lines,
+    style     = 'minimal',
+    border    = 'rounded',
+    zindex    = 100,
+    title     = ' Octopunk ',
+    title_pos = 'left',
+    noautocmd = true,
+  })
+  pcall(vim.api.nvim_set_option_value, 'winhighlight',
+    'Normal:NormalFloat', { scope = 'local', win = win })
+
+  -- Dismiss on q, <Esc>, or when leaving the window.
+  for _, key in ipairs({ 'q', '<Esc>' }) do
+    vim.keymap.set('n', key, function()
+      if self._help_win and vim.api.nvim_win_is_valid(self._help_win) then
+        pcall(vim.api.nvim_win_close, self._help_win, true)
+        self._help_win = nil
+      end
+    end, { buffer = buf, silent = true, nowait = true })
+  end
+  vim.api.nvim_create_autocmd('BufLeave', {
+    buffer = buf,
+    once   = true,
+    callback = function()
+      if self._help_win and vim.api.nvim_win_is_valid(self._help_win) then
+        pcall(vim.api.nvim_win_close, self._help_win, true)
+        self._help_win = nil
+      end
+    end,
+  })
+
+  self._help_win = win
+end
+
+-- Open the thread pane for review threads anchored at the current
+-- cursor position on the diff. Equivalent to <CR> on a diff buffer.
+-- Only meaningful in review mode with a file diff open.
+function View:thread_open()
+  if self._mode ~= 'review' then
+    self._app:log():info('octopunk: thread-open only works in review mode')
+    return
+  end
+  if not self._review.diff then
+    self._app:log():info('octopunk: no file diff open; select a file from the tree first')
+    return
+  end
+  self._review.diff:open_thread_at_cursor()
 end
 
 -- Review-session lifecycle: pending review on GitHub. While a pending

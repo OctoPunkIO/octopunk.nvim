@@ -785,6 +785,7 @@ function M.thread(thread, total_width, opts)
 
   local boxes = {}
   local links = {}
+  local footer_rows = {}
   local comment_rows = {}
 
   for i, c in ipairs(thread.comments or {}) do
@@ -821,6 +822,8 @@ function M.thread(thread, total_width, opts)
       end
     end
 
+    append_reactions(out, links, footer_rows, c, rail_prefix, rail, 'comment')
+
     local end_lnum = #out
     table.insert(boxes, { start = start_lnum, ['end'] = end_lnum, kind = 'comment' })
     comment_rows[c.id] = { start = start_lnum, ['end'] = end_lnum }
@@ -849,6 +852,7 @@ function M.thread(thread, total_width, opts)
     lines        = out,
     boxes        = boxes,
     links        = links,
+    footer_rows  = footer_rows,
     header_box   = header_box,
     hint_row     = hint_row,
     comment_rows = comment_rows,

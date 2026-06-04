@@ -67,6 +67,7 @@ function M.new(opts)
   self._on_delete           = opts.on_delete           or function() end
   self._on_toggle_mode      = opts.on_toggle_mode      or function() end
   self._on_toggle_resolve   = opts.on_toggle_resolve   or function() end
+  self._on_reaction_url     = opts.on_reaction_url     or function() end
 
   self._buf            = nil
   self._win            = nil   -- the window currently displaying the thread
@@ -119,6 +120,43 @@ local function comment_at_cursor(self)
   return nil
 end
 
+local function url_at_cursor(self)
+  if not self:is_open() then return nil end
+  local row = vim.api.nvim_win_get_cursor(self._win)[1] - 1
+  local col = vim.fn.col('.') - 1
+  local marks = vim.api.nvim_buf_get_extmarks(
+    self._buf, NS, { row, 0 }, { row, -1 }, { details = true })
+  local exact, whole_line, any
+  for _, m in ipairs(marks) do
+    if m[4] and m[4].url then
+      any = any or m[4].url
+      local is_whole_line = m[4].end_row and m[4].end_row > row
+      if is_whole_line then
+        whole_line = whole_line or m[4].url
+      else
+        local start_col = m[3] or 0
+        local end_col   = m[4].end_col or (start_col + 1)
+        if col >= start_col and col < end_col then
+          exact = m[4].url
+          break
+        end
+      end
+    end
+  end
+  return exact or whole_line or any
+end
+
+local function dispatch_url(self)
+  local url = url_at_cursor(self)
+  if not url then return false end
+  if url:match('^octopunk%-reaction://') then
+    self._on_reaction_url(url)
+  else
+    vim.ui.open(url)
+  end
+  return true
+end
+
 local function bind_keymaps(self)
   local b = self._buf
   vim.keymap.set('n', 'q', function() self:hide() end,
@@ -157,6 +195,15 @@ local function bind_keymaps(self)
     if vim.fn.foldlevel('.') > 0 then vim.cmd('normal! za') end
   end, { buffer = b, silent = true, nowait = true,
          desc = 'octopunk: toggle fold of comment under cursor' })
+  vim.keymap.set('n', '<CR>', function() dispatch_url(self) end,
+    { buffer = b, silent = true, nowait = true,
+      desc = 'octopunk: activate link / reaction under cursor' })
+  vim.keymap.set('n', 'gx', function() dispatch_url(self) end,
+    { buffer = b, silent = true,
+      desc = 'octopunk: open URL / activate reaction under cursor' })
+  vim.keymap.set('n', '<LeftRelease>', function() dispatch_url(self) end,
+    { buffer = b, silent = true,
+      desc = 'octopunk: click clickable element to activate' })
   vim.keymap.set('n', 'T', function() self._on_toggle_mode() end,
     { buffer = b, silent = true, nowait = true,
       desc = 'octopunk: toggle timeline / review mode' })
@@ -229,6 +276,15 @@ local function paint(self)
         hl_group = 'OctopunkEventBg', hl_eol = true,
       })
     end
+  end
+  for _, f in ipairs(rendered.footer_rows or {}) do
+    local row = (f.row or 1) - 1
+    pcall(vim.api.nvim_buf_set_extmark, self._buf, NS, row, 0, {
+      end_row  = row + 1,
+      end_col  = 0,
+      hl_group = 'OctopunkEventHeader',
+      hl_eol   = true,
+    })
   end
   for _, link in ipairs(rendered.links or {}) do
     if link.whole_line then
@@ -320,6 +376,9 @@ function M:show(diff, threads, index, ctx, mode, anchor, layout_opts)
   set_thread_win_options(self)
   paint(self)
   bind_keymaps(self)
+  if diff.restore_thread_peer_view then
+    diff:restore_thread_peer_view()
+  end
   pcall(vim.api.nvim_set_current_win, self._win)
 
   -- If the user closes the thread window manually (`:q`,

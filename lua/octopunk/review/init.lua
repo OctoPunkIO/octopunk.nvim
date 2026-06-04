@@ -62,24 +62,29 @@ local function parse_github_url(url)
   return { owner = owner, repo = repo }
 end
 
-local function any_remote_matches(target)
+-- Returns the remote name that matches target, or nil. Prefers
+-- 'origin' when it matches (common single-remote setup); otherwise
+-- the first matching remote.
+local function find_matching_remote(target)
   local r = gsh({ 'remote', '-v' })
-  if r.code ~= 0 then return false end
+  if r.code ~= 0 then return nil end
   local t_owner, t_repo = target:match('^([^/]+)/(.+)$')
-  if not (t_owner and t_repo) then return false end
+  if not (t_owner and t_repo) then return nil end
   local olower = t_owner:lower()
   local nlower = t_repo:lower()
 
+  local first_match = nil
   for line in (r.stdout or ''):gmatch('[^\n]+') do
-    local url = line:match('^%S+%s+(%S+)%s+%(')
+    local remote_name, url = line:match('^(%S+)%s+(%S+)%s+%(')
     local parsed = parse_github_url(url)
     if parsed
         and parsed.owner:lower() == olower
         and parsed.repo:lower()  == nlower then
-      return true
+      if remote_name == 'origin' then return 'origin' end
+      first_match = first_match or remote_name
     end
   end
-  return false
+  return first_match
 end
 
 local function tracked_tree_clean()
@@ -125,8 +130,10 @@ function M.enter(app, callback)
   local cwd = vim.fn.getcwd()
 
   local need_clone = false
+  local fetch_remote = nil
   if in_git_repo() then
-    if not any_remote_matches(target) then
+    fetch_remote = find_matching_remote(target)
+    if not fetch_remote then
       local msg = string.format("no remote in cwd points to '%s'; check `git remote -v`", target)
       log:error('review: %s', msg); callback(false, msg); return
     end
@@ -149,7 +156,7 @@ function M.enter(app, callback)
     callback(ok, payload)
   end
 
-  local function do_pr_checkout()
+  local function do_pr_checkout(fetch_remote)
     -- Save what to restore on `:Octopunk review-exit`. If we're
     -- already on a detached HEAD on entry, the sha is the right
     -- "prior" to return to; otherwise the branch name.
@@ -212,7 +219,7 @@ function M.enter(app, callback)
     -- so a partial-clone lazy blob fetch during checkout succeeds even
     -- when the user's configured helper is broken (stale vscode-server
     -- node binary, GUI askpass with no display, etc.).
-    vim.system(Git.cmd({ 'fetch', 'origin', refspec }), { text = true }, function(fout)
+    vim.system(Git.cmd({ 'fetch', fetch_remote or 'origin', refspec }), { text = true }, function(fout)
       vim.schedule(function()
         if fout.code ~= 0 then
           local msg = fout.stderr ~= '' and fout.stderr or ('git exited ' .. fout.code)
@@ -267,11 +274,11 @@ function M.enter(app, callback)
             log:error('review: clone failed: %s', msg)
             finish(false, msg); return
           end
-          do_pr_checkout()
+          do_pr_checkout(fetch_remote)
         end)
       end)
   else
-    do_pr_checkout()
+    do_pr_checkout(fetch_remote)
   end
 end
 

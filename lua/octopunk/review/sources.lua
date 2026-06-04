@@ -12,6 +12,8 @@
 -- as the base sources module (and rely on `gh api graphql` for the
 -- viewer's auth/token).
 
+local Reactions = require('octopunk.reactions')
+
 local M = {}
 
 local function decode(stdout)
@@ -118,6 +120,7 @@ query($org: String!, $repo: String!, $number: Int!) {
               pullRequestReview { id }
               viewerCanUpdate
               viewerCanDelete
+              reactionGroups { content viewerHasReacted users { totalCount } }
             }
           }
         }
@@ -169,6 +172,7 @@ local function normalize_meta(response, viewer_login)
           can_update    = c.viewerCanUpdate or false,
           can_delete    = c.viewerCanDelete or false,
           is_pending    = c.state == 'PENDING',
+          reactions     = Reactions.normalize(c.reactionGroups),
         })
       end
       table.insert(threads, {
@@ -257,6 +261,7 @@ query($org: String!, $repo: String!, $number: Int!, $after: String) {
               originalCommit { oid } commit { oid }
               state pullRequestReview { id }
               viewerCanUpdate viewerCanDelete
+              reactionGroups { content viewerHasReacted users { totalCount } }
             }
           }
         }
@@ -267,8 +272,8 @@ query($org: String!, $repo: String!, $number: Int!, $after: String) {
 ]]
 
 -- Per-thread comment pagination via `node(id:)`. Same shape as the
--- view-side query but uses review-mode's comment fields (no
--- reactionGroups -- review mode doesn't surface reactions).
+-- view-side query but uses review-mode's comment fields plus
+-- reactionGroups for the focused thread pane footer.
 local THREAD_COMMENTS_PAGE_QUERY = [[
 query($id: ID!, $after: String) {
   node(id: $id) {
@@ -281,6 +286,7 @@ query($id: ID!, $after: String) {
           originalCommit { oid } commit { oid }
           state pullRequestReview { id }
           viewerCanUpdate viewerCanDelete
+          reactionGroups { content viewerHasReacted users { totalCount } }
         }
       }
     }

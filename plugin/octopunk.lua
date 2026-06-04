@@ -33,14 +33,33 @@ local DEFAULT_PATH = { 'search' }
 
 -- Helper: find the View attached to the current buffer (if any) so
 -- review-mode and action subcommands can dispatch back into the right
--- tab even when invoked from the cmdline.
+-- tab even when invoked from the cmdline. Falls back to scanning the
+-- current tabpage when the current buffer isn't a view buffer — diff
+-- buffers, thread panes, and other sub-components don't carry
+-- octopunk_view_ref, but they always share a tab with the tree or
+-- conversation buffer that does.
 local function view_for_current_buffer()
-  local ok, ref = pcall(vim.api.nvim_buf_get_var, 0, 'octopunk_view_ref')
-  if not ok or type(ref) ~= 'table' then return nil end
-  local View = require('octopunk.view')
-  local registry = View._registry()
-  local v = registry:get(ref)
-  if v and v:is_valid() then return v end
+  local function try_buf(buf)
+    local ok, ref = pcall(vim.api.nvim_buf_get_var, buf, 'octopunk_view_ref')
+    if not ok or type(ref) ~= 'table' then return nil end
+    local View = require('octopunk.view')
+    local registry = View._registry()
+    local v = registry:get(ref)
+    if v and v:is_valid() then return v end
+    return nil
+  end
+
+  local v = try_buf(0)
+  if v then return v end
+
+  -- Scan the current tabpage's windows for a view-carrying buffer.
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if buf ~= vim.api.nvim_get_current_buf() then
+      v = try_buf(buf)
+      if v then return v end
+    end
+  end
   return nil
 end
 
@@ -64,6 +83,11 @@ local SUBCOMMANDS = {
   review          = on_view('checkout'),
   checkout        = on_view('checkout'),
   ['review-toggle']  = on_view('toggle_mode'),
+  ['thread-open']    = on_view('thread_open'),
+  ['comment-add']    = on_view('add_comment'),
+  ['comment-reply']  = on_view('quote_reply'),
+  ['comment-edit']   = on_view('edit_at_cursor'),
+  ['comment-delete'] = on_view('delete_at_cursor'),
   ['review-exit']    = function(app)
     -- Flip the view out of review mode FIRST so the diff windows tear
     -- down cleanly while the git working tree is still on the PR
